@@ -113,3 +113,13 @@ def test_reads_at_the_caller_offset(codec):
     data = bytearray(b"\xde\xad" + encode(-1, 725))
     assert codec.readFLOAT(2, parsed, data) == 6
     assert parsed["FLOATType"] == pytest.approx(72.5)
+
+
+@pytest.mark.parametrize(
+    "exponent, mantissa, text",
+    [(-1, 983, "98.3"), (-2, 1, "0.01"), (-1, 3, "0.3"), (-2, -4096, "-40.96")],
+)
+def test_decimal_values_print_as_displayed(codec, exponent, mantissa, text):
+    """No binary approximation leaks through: 983e-1 is 98.3, not 98.30000000000001."""
+    value, _ = read(codec, encode(exponent, mantissa))
+    assert repr(value) == text

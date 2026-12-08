@@ -309,3 +309,138 @@ def test_no_verification_when_disabled():
     client.socket.incoming = [set_result(client.codec, [PLETH])]
     assert client.set_wave_priority([PLETH], verify=False) is not None
     assert len(client.socket.sent) == 1  # no Get request
+
+
+# -- keep-alive and extended poll renewal ---------------------------------------
+
+
+@pytest.mark.parametrize(
+    "period, timeout",
+    [(0.039, 10.0), (3.29, 10.0), (3.3, 9.9), (10.0, 30.0), (43.0, 129.0), (60.0, 130.0)],
+)
+def test_association_timeout_table(period, timeout):
+    from intellipy.client import association_timeout
+
+    assert association_timeout(period) == pytest.approx(timeout)
+
+
+class FakeClock:
+    """Stands in for the ``time`` module: each reading advances by `step`."""
+
+    def __init__(self, step):
+        self.now = 0.0
+        self.step = step
+
+    def monotonic(self):
+        self.now += self.step
+        return self.now
+
+
+def extended_poll_periods(client):
+    """The active_period, in seconds, of every extended poll request sent."""
+    from intellipy.client import TICKS_PER_SECOND
+
+    periods = []
+    for message in client.socket.sent:
+        if b"\xf1\x3b" in message:  # NOM_ACT_POLL_MDIB_DATA_EXT
+            ticks = int.from_bytes(message[-4:], "big")
+            periods.append(ticks / TICKS_PER_SECOND)
+    return periods
+
+
+def test_polls_are_renewed_before_expiry(monkeypatch):
+    import intellipy.client as module
+
+    monkeypatch.setattr(module, "time", FakeClock(0.01))
+    monkeypatch.setattr(module, "EXTENDED_POLL_PERIOD", 0.3)
+    monkeypatch.setattr(module, "EXTENDED_POLL_RENEWAL", 0.1)
+
+    client = make_client()
+    list(client.stream(duration=1.0, classes=["NOM_MOC_VMO_METRIC_NU"]))
+    periods = extended_poll_periods(client)
+
+    assert len(periods) == 5
+    assert periods[:4] == pytest.approx([0.3] * 4)
+    # The last renewal asks only for what is left of the stream.
+    assert periods[-1] < 0.3
+
+
+def test_short_stream_is_not_renewed(monkeypatch):
+    import intellipy.client as module
+
+    monkeypatch.setattr(module, "time", FakeClock(0.01))
+    client = make_client()
+    list(client.stream(duration=0.5, classes=["NOM_MOC_VMO_METRIC_NU"]))
+    assert extended_poll_periods(client) == pytest.approx([0.5])
+
+
+def test_keep_alives_at_a_third_of_the_timeout(monkeypatch):
+    import intellipy.client as module
+
+    monkeypatch.setattr(module, "time", FakeClock(0.1))
+    client = make_client()
+    client.keep_alive_time = 10.0
+    list(client.stream(duration=20.0, classes=["NOM_MOC_VMO_METRIC_NU"]))
+    keep_alives = [m for m in client.socket.sent if b"\x0c\x16" in m]
+    assert len(keep_alives) == 5  # every ~3.4 s over 20 s
+
+
+# -- UDP socket ----------------------------------------------------------------
+
+
+def test_udp_drops_datagrams_from_other_hosts():
+    import socket
+
+    from intellipy.Sockets.UDP import UDP
+
+    receiver = UDP(portAddress="127.0.0.1", portNumber=0, timeout=1.0)
+    receiver.socket.bind(("127.0.0.1", 0))
+    port = receiver.socket.getsockname()[1]
+
+    other = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        other.bind(("127.0.0.2", 0))
+    except OSError:
+        pytest.skip("no second loopback address to send from")
+    monitor = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        other.sendto(b"stray", ("127.0.0.1", port))
+        monitor.sendto(b"data", ("127.0.0.1", port))
+        assert receiver.receive() == b"data"
+        assert receiver.dropped == 1
+    finally:
+        other.close()
+        monitor.close()
+        receiver.close()
+
+
+def test_udp_accepts_anyone_before_the_monitor_is_known():
+    import socket
+
+    from intellipy.Sockets.UDP import UDP
+
+    receiver = UDP(portAddress="0.0.0.0", portNumber=0, timeout=1.0)
+    receiver.socket.bind(("127.0.0.1", 0))
+    port = receiver.socket.getsockname()[1]
+    sender = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sender.sendto(b"hello", ("127.0.0.1", port))
+        assert receiver.receive() == b"hello"
+    finally:
+        sender.close()
+        receiver.close()
+
+
+def test_unsupported_absolute_time_decodes_as_none(replies):
+    """Poll results fill AbsoluteTime with 0xff (PIPG p. 62), not a date."""
+    from intellipy.enumerate import _find
+
+    client = make_client()
+    reply = _find(client.codec.readData(replies[1]), "PollMdibDataReplyExt")
+    assert set(reply["AbsoluteTime"].values()) == {None}
+
+    event, _ = client.codec.readData(replies[0])
+    clock = event["MDSCreateInfo"]["MDSAttributeList"]["AttributeList"]["AVAType"][
+        "NOM_ATTR_TIME_ABS"
+    ]["AttributeValue"]["AbsoluteTime"]
+    assert (clock["century"], clock["year"], clock["month"], clock["day"]) == (20, 17, 11, 4)

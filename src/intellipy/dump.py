@@ -250,6 +250,12 @@ def main(argv=None):
     with IntellivueClient(transport=args.transport, **options) as client:
         print("associating...", flush=True)
         client.associate()
+        if client.demo_mode:
+            print(
+                "WARNING: the monitor is in demo mode; its signals are synthetic, "
+                "not patient data",
+                flush=True,
+            )
 
         signals = client.enumerate()
         print(f"\nmonitor exposes {len(signals)} signals:")

@@ -43,6 +43,10 @@ class UDP(Socket.Socket):
         # Buffer Size (specified in manual p29)
         self.buffer_size = 2048
 
+        #: Datagrams dropped because they did not come from the monitor.
+        self.dropped = 0
+        self._resolved = {}
+
         self.set_timeout(timeout)
 
     def set_timeout(self, timeout):
@@ -82,17 +86,34 @@ class UDP(Socket.Socket):
     def receive(self):
         """Receives message
 
+        Once `portAddress` names the monitor, datagrams from any other host are
+        dropped: a second monitor or a stray sender on the segment must not be
+        decoded as this monitor's data. While `portAddress` is a wildcard
+        (``0.0.0.0``, waiting for a connect indication), everything is accepted.
+
         Returns
         -------
         udp_data: bytes
             received message
 
         """
-
-        udp_data = ""
-        while udp_data == "":
+        while True:
             udp_data, address = self.socket.recvfrom(self.buffer_size)
-        return udp_data
+            expected = self._peer_address()
+            if expected is None or address[0] == expected:
+                return udp_data
+            self.dropped += 1
+
+    def _peer_address(self):
+        """The monitor's IP address, or None while it is not known yet."""
+        if self.portAddress in (None, "", "0.0.0.0"):
+            return None
+        if self.portAddress not in self._resolved:
+            try:
+                self._resolved[self.portAddress] = socket.gethostbyname(self.portAddress)
+            except OSError:
+                return None
+        return self._resolved[self.portAddress]
 
     def close(self):
         """closes socket"""

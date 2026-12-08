@@ -124,8 +124,39 @@ OPERATING_MODE_DEMO = 0x2000
 #: Largest MTU negotiable per transport (PIPG p. 71).
 MAX_MTU = {"udp": 1364, "rs232": 1000}
 
-#: Seconds of margin subtracted from the negotiated keep-alive period.
-KEEP_ALIVE_MARGIN = 5.0
+#: Keep-alives go out at this fraction of the association timeout, so that
+#: one can be lost without the monitor dropping the association.
+KEEP_ALIVE_FRACTION = 1 / 3
+
+#: Seconds of periodic results requested per extended poll. RelativeTime is a
+#: 32-bit count of 1/8000 s, so a request cannot exceed about 149 hours; an
+#: open-ended stream renews its polls instead (PIPG p. 60).
+EXTENDED_POLL_PERIOD = 24 * 60 * 60
+
+#: Seconds before an extended poll expires that it is renewed.
+EXTENDED_POLL_RENEWAL = 60.0
+
+
+def association_timeout(min_poll_period):
+    """Silence, in seconds, after which the monitor aborts the association.
+
+    It follows from the negotiated ``min_poll_period`` (PIPG p. 70): 10 s below
+    3.3 s, three periods up to 43 s, and 130 s beyond.
+
+    Parameters
+    ----------
+    min_poll_period: float
+        Negotiated minimum poll period, in seconds.
+
+    Returns
+    -------
+    float
+    """
+    if min_poll_period < 3.3:
+        return 10.0
+    if min_poll_period <= 43.0:
+        return 3.0 * min_poll_period
+    return 130.0
 
 
 class AssociationError(RuntimeError):
@@ -341,6 +372,8 @@ def _demog_date(attributes, name):
     year = value.get("year", 0)
     month = value.get("month", 0)
     day = value.get("day", 0)
+    if None in (century, year, month, day):
+        return None  # 0xff, not BCD: unset
     if not (century or year or month or day):
         return None
     return f"{century:02d}{year:02d}-{month:02d}-{day:02d}"
@@ -475,8 +508,9 @@ class IntellivueClient:
     Attributes
     ----------
     keep_alive_time: float
-        Longest silence the monitor tolerates, in seconds, negotiated in the
-        association response.
+        Longest silence the monitor tolerates, in seconds: the association
+        timeout that follows from the ``min_poll_period`` negotiated in the
+        association response (see :func:`association_timeout`).
 
     rejected_waves: list
         Entries of the last :meth:`set_wave_priority` call that the monitor
@@ -650,7 +684,7 @@ class IntellivueClient:
                 ]["AttributeList"]["AVAType"]["NOM_POLL_PROFILE_SUPPORT"][
                     "AttributeValue"
                 ]["PollProfileSupport"]
-                self.keep_alive_time = (
+                self.keep_alive_time = association_timeout(
                     profile["min_poll_period"]["RelativeTime"] / TICKS_PER_SECOND
                 )
                 self.granted_poll_options = _granted_poll_options(profile)
@@ -961,24 +995,33 @@ class IntellivueClient:
 
         """
         wanted = set(CLASS_POLLS if classes is None else classes)
-        poll_ticks = int((duration or 60 * 60 * 72) * TICKS_PER_SECOND)
 
-        for poll_number, (oid_class, message_type) in enumerate(STREAM_POLLS, start=1):
-            if oid_class in wanted:
-                self.socket.send(
-                    self.codec.writeData(
-                        message_type,
-                        {"RelativeTime": poll_ticks, "poll_number": poll_number},
+        def request_polls(seconds):
+            ticks = int(seconds * TICKS_PER_SECOND)
+            for poll_number, (oid_class, message_type) in enumerate(
+                STREAM_POLLS, start=1
+            ):
+                if oid_class in wanted:
+                    self.socket.send(
+                        self.codec.writeData(
+                            message_type,
+                            {"RelativeTime": ticks, "poll_number": poll_number},
+                        )
                     )
-                )
 
         started = time.monotonic()
+        ends = None if duration is None else started + duration
+        # Each request covers at most EXTENDED_POLL_PERIOD; longer streams
+        # renew shortly before it runs out. A renewed poll restarts its
+        # sequence numbers at 0, which gap detection treats as a restart.
+        active = EXTENDED_POLL_PERIOD if ends is None else min(duration, EXTENDED_POLL_PERIOD)
+        request_polls(active)
+        polls_expire = started + active
         last_sent = started
-        # A keep-alive is due before the negotiated period elapses; the margin
-        # absorbs round-trip delay.
-        keep_alive_period = max(self.keep_alive_time - KEEP_ALIVE_MARGIN, 1.0)
+        # A keep-alive is due well before the association times out.
+        keep_alive_period = max(self.keep_alive_time * KEEP_ALIVE_FRACTION, 1.0)
 
-        while duration is None or time.monotonic() - started < duration:
+        while ends is None or time.monotonic() < ends:
             try:
                 message = self.socket.receive()
             except TimeoutError:
@@ -996,9 +1039,22 @@ class IntellivueClient:
                 elif message_type in POLL_REPLY_TYPES:
                     yield from self._decode_poll_reply(self.codec.readData(message))
 
-            if self.keep_alive_time and time.monotonic() - last_sent > keep_alive_period:
+            now = time.monotonic()
+            if now > polls_expire - EXTENDED_POLL_RENEWAL and (
+                ends is None or ends > polls_expire
+            ):
+                active = (
+                    EXTENDED_POLL_PERIOD
+                    if ends is None
+                    else min(ends - now, EXTENDED_POLL_PERIOD)
+                )
+                request_polls(active)
+                polls_expire = now + active
+                last_sent = now
+
+            if self.keep_alive_time and now - last_sent > keep_alive_period:
                 self.socket.send(self.codec.writeData("MDSSinglePollAction"))
-                last_sent = time.monotonic()
+                last_sent = now
 
     def stream_to_queues(self, numeric_queue=None, wave_queue=None, alarm_queue=None,
                          duration=None, enum_queue=None):

@@ -87,8 +87,10 @@ if "POLL_EXT_ENUM" not in client.granted_poll_options:
     print("this monitor will not serve enumeration objects")
 ```
 
-The response also carries the **minimum poll period**, which `intellipy` stores as
-{attr}`~intellipy.client.IntellivueClient.keep_alive_time` — the longest the client
+The response also carries the **minimum poll period**, which sets the association
+timeout (PIPG p. 70): 10 s below a 3.3 s period, three periods up to 43 s, 130 s
+beyond. `intellipy` stores that timeout as
+{attr}`~intellipy.client.IntellivueClient.keep_alive_time`: the longest the client
 may stay silent before the monitor drops the association.
 
 A refusal arrives instead as `AssociationRefuse` (session byte `0x0C`), and
@@ -104,24 +106,36 @@ model, serial number, firmware revisions, bed label, and the two clocks
 - `NOM_ATTR_TIME_REL` — the relative tick counter's current value.
 
 That relative value becomes the **origin all sample timestamps are measured from**,
-stored as {attr}`~intellipy.client.IntellivueClient.relative_initial_time`.
+stored as {attr}`~intellipy.client.IntellivueClient.relative_initial_time`. The
+monitor's identity (bed label, system id, model, operating mode) is kept in
+{attr}`~intellipy.client.IntellivueClient.monitor`. Check
+{attr}`~intellipy.client.IntellivueClient.demo_mode` before recording: a monitor in
+demo mode generates synthetic signals.
 
 :::{important}
 The create event is a **confirmed** event report: it must be answered with an
 `MDSCreateEventResult`. A client that skips the acknowledgement sees the monitor
 re-announce itself in a loop and never accept a poll. This is the single most common
-way an otherwise correct implementation fails to get data.
+way an otherwise correct implementation fails to get data. The monitor can also repeat
+the event later, and it will not honour a release while one is unanswered, so the
+client confirms create events whenever they arrive.
 :::
 
 ## Keeping it alive
 
-The monitor drops an association that goes quiet for longer than the negotiated
-period. During streaming there is usually traffic anyway, but a monitor with no
-waveforms on its priority list and no numerics changing can be silent for a long time.
+The monitor aborts an association when it has *received* nothing from the client for
+longer than the timeout. With extended polls the client hardly speaks: the monitor
+streams results on its own, so incoming traffic does not keep the association alive.
 
 {meth}`~intellipy.client.IntellivueClient.stream` therefore paces keep-alives off a
-monotonic clock: if nothing has been *sent* for `keep_alive_time - 5 s`, it sends a
-single poll (`MDSSinglePollAction`) and resets the timer. Pacing off send time rather
+monotonic clock: if nothing has been *sent* for a third of `keep_alive_time`, it sends
+a single poll of the alert monitor's static context (`MDSSinglePollAction`, the
+message the guide recommends, p. 63) and resets the timer. A third leaves room for one
+keep-alive to be lost.
+
+Each extended poll asks for results over a limited time (24 h at most here, since the
+period is a 32-bit tick count). A longer or open-ended stream re-sends its polls a
+minute before they expire. Pacing off send time rather
 than off received traffic means the keep-alive does not depend on data arriving —
 which is exactly the case where it is needed.
 

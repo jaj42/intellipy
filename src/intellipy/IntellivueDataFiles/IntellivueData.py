@@ -2248,7 +2248,13 @@ class IntellivueData(object):
             if mantissa >= 0x800000:
                 mantissa -= 0x1000000
 
-            current_message_dict["FLOATType"] = mantissa * 10**exponent
+            value = mantissa * 10**exponent
+            # A negative exponent yields a binary approximation (983e-1 is
+            # 98.30000000000001); round to the decimals the exponent carries
+            # so the value reads as the monitor displays it.
+            if exponent < 0:
+                value = round(value, -exponent)
+            current_message_dict["FLOATType"] = value
 
         index += 4
 
@@ -2466,7 +2472,12 @@ class IntellivueData(object):
                             temp_bin = "{0:08b}".format(temp_value)
                             digit_one = int(temp_bin[0:4], 2)
                             digit_two = int(temp_bin[4:8], 2)
-                            value = int(str(digit_one) + str(digit_two))
+                            # A nibble above 9 is not a digit: the monitor
+                            # fills unsupported times with 0xff (PIPG p. 62).
+                            if digit_one > 9 or digit_two > 9:
+                                value = None
+                            else:
+                                value = digit_one * 10 + digit_two
                             current_message_dict[data_type] = value
                             index += 1
 
