@@ -23,9 +23,10 @@ with IntellivueClient("udp", timeout=5.0) as client:
 
 Subscription is a single call and takes effect immediately; the reply
 (`MDSSetPriorityListResult`) is returned if the monitor confirms within the timeout,
-`None` if it does not. `None` is not conclusive — the list may still have been set —
-so check with {meth}`~intellipy.client.IntellivueClient.get_priority_list` if it
-matters.
+`None` if it does not. The call then reads the list back: the monitor **silently drops**
+labels that do not exist, objects that are unavailable, and anything beyond three ECG
+waves (or the one compound ECG wave) plus eight non-ECG waves. Dropped entries end up in
+{attr}`~intellipy.client.IntellivueClient.rejected_waves` and raise a `UserWarning`.
 
 **How many waveforms?** Each is a continuous stream: ECG at 500 Hz, Pleth and ABP at
 125 Hz, Resp at 62.5 Hz. Over UDP a handful is fine; over RS232 the link is the

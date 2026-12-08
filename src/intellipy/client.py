@@ -57,6 +57,7 @@ path mirrors it structurally but is untested here (see the docs).
 """
 
 import time
+import warnings
 
 from intellipy.IntellivueDataFiles.IntellivueData import IntellivueData
 from intellipy.enumerate import (
@@ -115,6 +116,10 @@ WAVE_MARKERS = {
 
 #: Poll results carry a 16-bit ``sequence_no`` (PIPG p. 62).
 SEQUENCE_MODULUS = 0x10000
+
+#: ``OperatingMode`` bit set while the monitor runs in demonstration mode,
+#: generating synthetic signals (PIPG p. 96).
+OPERATING_MODE_DEMO = 0x2000
 
 #: Largest MTU negotiable per transport (PIPG p. 71).
 MAX_MTU = {"udp": 1364, "rs232": 1000}
@@ -268,6 +273,31 @@ def _wave_label(label):
     return label
 
 
+def _label_code(codec, label):
+    """The 4-byte TextId code for a priority list entry, or None if unknown."""
+    label = _wave_label(label)
+    if isinstance(label, (bytes, bytearray)):
+        return bytes(label)
+    if isinstance(label, int):
+        return label.to_bytes(4, "big")
+    code = codec.DataKeys["TextId"].get(label)
+    return code if isinstance(code, bytes) else None
+
+
+def _text_id_codes(decoded):
+    """Every raw ``TextId_code`` in a decoded message, in order."""
+    codes = []
+    if isinstance(decoded, dict):
+        if isinstance(decoded.get("TextId_code"), bytes):
+            codes.append(decoded["TextId_code"])
+        for value in decoded.values():
+            codes += _text_id_codes(value)
+    elif isinstance(decoded, (list, tuple)):
+        for value in decoded:
+            codes += _text_id_codes(value)
+    return codes
+
+
 def _demog_string(attributes, name):
     """A demographics String attribute, or None when blank.
 
@@ -314,6 +344,70 @@ def _demog_date(attributes, name):
     if not (century or year or month or day):
         return None
     return f"{century:02d}{year:02d}-{month:02d}-{day:02d}"
+
+
+def _label_text(value):
+    """Text of a decoded ``VariableLabel``, without its NUL padding."""
+    if not isinstance(value, dict):
+        return None
+    raw = value.get("VariableLabel", {}).get("value")
+    if not isinstance(raw, list):
+        return None
+    text = bytes(raw).split(b"\x00", 1)[0].decode("latin-1").strip()
+    return text or None
+
+
+def _parse_monitor_identity(codec, attributes):
+    """Who the monitor says it is, from its MDS create event attributes.
+
+    Parameters
+    ----------
+    codec: IntellivueData
+        Needed to turn a named operating mode back into bits.
+
+    attributes: dict
+        The create event's ``AVAType`` mapping.
+
+    Returns
+    -------
+    dict
+        ``bed_label``, ``system_id`` (the monitor's MAC address, as
+        ``aa:bb:cc:dd:ee:ff``), ``manufacturer``, ``model``, ``operating_mode``
+        (int bit field) and ``application_area``. Missing fields are None.
+
+    """
+
+    def value(name):
+        entry = attributes.get(name, {})
+        found = entry.get("AttributeValue", {}) if isinstance(entry, dict) else {}
+        return found if isinstance(found, dict) else {}
+
+    system_id = value("NOM_ATTR_SYS_ID").get("VariableLabel", {}).get("value")
+    if isinstance(system_id, list) and system_id:
+        system_id = ":".join(f"{byte:02x}" for byte in system_id)
+    else:
+        system_id = None
+
+    bed_label = value("NOM_ATTR_ID_BED_LABEL").get("String", {})
+    bed_label = (
+        str(bed_label.get("value", "")).rstrip("\x00").strip() or None
+        if isinstance(bed_label, dict)
+        else None
+    )
+
+    model = value("NOM_ATTR_ID_MODEL").get("SystemModel", {})
+    mode = value("NOM_ATTR_MODE_OP").get("OperatingMode")
+
+    return {
+        "bed_label": bed_label,
+        "system_id": system_id,
+        "manufacturer": _label_text(model.get("manufacturer")),
+        "model": _label_text(model.get("model_number")),
+        "operating_mode": _flag_bits(codec, "OperatingMode", mode)
+        if mode is not None
+        else None,
+        "application_area": value("NOM_ATTR_AREA_APPL").get("ApplicationArea"),
+    }
 
 
 def _parse_demographics(observation):
@@ -384,6 +478,10 @@ class IntellivueClient:
         Longest silence the monitor tolerates, in seconds, negotiated in the
         association response.
 
+    rejected_waves: list
+        Entries of the last :meth:`set_wave_priority` call that the monitor
+        left off its priority list.
+
     granted_poll_options: set of str
         Poll profile extension options the monitor accepted, as ``POLL_EXT_*``
         names. ``"POLL_EXT_ENUM"`` in this set means enumeration objects can be
@@ -391,6 +489,12 @@ class IntellivueClient:
 
     initial_time: dict
         Absolute wall-clock time reported by the monitor at association.
+
+    monitor: dict or None
+        The monitor's identity, from its MDS create event: ``bed_label``,
+        ``system_id`` (MAC address), ``manufacturer``, ``model``,
+        ``operating_mode`` and ``application_area``. Check :attr:`demo_mode`
+        before recording.
 
     relative_initial_time: int
         Monitor tick count at association; the origin all sample times are
@@ -432,6 +536,8 @@ class IntellivueClient:
         self.initial_time = None
         self.relative_initial_time = 0
         self.granted_poll_options = set()
+        self.monitor = None
+        self.rejected_waves = []
 
         self._reset_decoder_state()
 
@@ -560,6 +666,7 @@ class IntellivueClient:
                 self.relative_initial_time = attributes["NOM_ATTR_TIME_REL"][
                     "AttributeValue"
                 ]["RelativeTime"]
+                self.monitor = _parse_monitor_identity(self.codec, attributes)
                 if response is not None:
                     return
 
@@ -567,6 +674,18 @@ class IntellivueClient:
                 raise AssociationError(f"monitor sent {message_type}")
 
         raise AssociationError("association was not completed before timeout")
+
+    @property
+    def demo_mode(self):
+        """True if the monitor is in demonstration mode.
+
+        A monitor in demo mode generates synthetic signals: nothing it sends
+        comes from a patient. Its measurements also carry the DEMO_DATA state,
+        so their ``valid`` flag is false. None before association.
+        """
+        if not self.monitor or self.monitor.get("operating_mode") is None:
+            return None
+        return bool(self.monitor["operating_mode"] & OPERATING_MODE_DEMO)
 
     def _acknowledge_create_event(self, message):
         """Confirm an MDS create event and return it decoded.
@@ -653,7 +772,7 @@ class IntellivueClient:
             key=lambda signal: (str(signal.oid_class), signal.handle or 0),
         )
 
-    def set_wave_priority(self, labels):
+    def set_wave_priority(self, labels, verify=True):
         """Subscribe to a set of waveforms.
 
         The monitor streams only the waveforms on its real-time priority list,
@@ -679,6 +798,13 @@ class IntellivueClient:
             the table (raising ``KeyError``) or, worse, present as some unrelated
             signal's name.
 
+        verify: bool
+            Read the list back and compare. The monitor silently drops entries
+            whose label does not exist or whose object is unavailable, and
+            anything past three ECG waves (or the compound ECG wave) plus eight
+            non-ECG waves (PIPG p. 286-287). Dropped entries are stored in
+            :attr:`rejected_waves` and reported with a warning.
+
         Returns
         -------
         dict or None
@@ -692,6 +818,7 @@ class IntellivueClient:
             which means the monitor never named that object.
 
         """
+        labels = list(labels)
         self.socket.send(
             self.codec.writeData(
                 "MDSSetPriorityListWAVE",
@@ -699,6 +826,7 @@ class IntellivueClient:
             )
         )
 
+        result = None
         deadline = time.monotonic() + self.timeout
         while time.monotonic() < deadline:
             try:
@@ -708,8 +836,39 @@ class IntellivueClient:
             if not message:
                 continue
             if self.codec.getMessageType(message) == "MDSSetPriorityListResult":
-                return self.codec.readData(message)
-        return None
+                result = self.codec.readData(message)
+                break
+
+        if verify:
+            self._check_wave_priority(labels)
+        return result
+
+    def _check_wave_priority(self, labels):
+        """Compare the monitor's wave priority list with what was asked for."""
+        current = self.get_priority_list()
+        if current is None:
+            warnings.warn(
+                "could not read back the wave priority list; the monitor may "
+                "have dropped some of the requested waves",
+                stacklevel=3,
+            )
+            return
+
+        # The request names no attribute, so the reply may hold the numeric
+        # list too; compare against the wave list only.
+        wave_list = _find(current, "NOM_ATTR_POLL_RTSA_PRIO_LIST")
+        accepted = set(_text_id_codes(current if wave_list is None else wave_list))
+        self.rejected_waves = [
+            label for label in labels if _label_code(self.codec, label) not in accepted
+        ]
+        if self.rejected_waves:
+            warnings.warn(
+                f"the monitor did not accept {len(self.rejected_waves)} of "
+                f"{len(labels)} waves: {self.rejected_waves!r}. Labels that do not "
+                "exist or whose object is unavailable are dropped, as is anything "
+                "past 3 ECG and 8 non-ECG waves.",
+                stacklevel=3,
+            )
 
     def get_priority_list(self):
         """Read back the monitor's current real-time priority list."""

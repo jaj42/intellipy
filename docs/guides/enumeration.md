@@ -95,7 +95,10 @@ The last row is why this matters: the wrong signal, no error. And `label` is not
 safe key either, since 34 of the 757 codes share a description with another code.
 :::
 
-Read the list back to confirm what took effect:
+`set_wave_priority` reads the list back itself and compares: anything the monitor
+dropped (unknown label, unavailable object, more than 3 ECG or 8 non-ECG waves) is
+listed in `client.rejected_waves` and reported with a `UserWarning`. To see the raw
+list, call:
 
 ```python
 client.get_priority_list()

@@ -60,6 +60,8 @@ def make_client(incoming=(), transport="udp"):
     client.initial_time = None
     client.relative_initial_time = 0
     client.granted_poll_options = set()
+    client.monitor = None
+    client.rejected_waves = []
     client._reset_decoder_state()
     return client
 
@@ -212,3 +214,98 @@ def test_no_masking_without_extended_range():
     info = {"extended_range": False, "value_mask": 0x0FFF}
     values, markers = client._split_samples(info, [0x1234])
     assert values == [0x1234] and markers == [()]
+
+
+# -- monitor identity ---------------------------------------------------------
+
+
+def test_monitor_identity_from_create_event(replies):
+    from intellipy.client import _parse_monitor_identity
+
+    client = make_client()
+    event, _ = client.codec.readData(replies[0])
+    attributes = event["MDSCreateInfo"]["MDSAttributeList"]["AttributeList"]["AVAType"]
+    client.monitor = _parse_monitor_identity(client.codec, attributes)
+
+    assert client.monitor == {
+        "bed_label": "LeTemple_1",
+        "system_id": "00:09:fb:70:d8:0b",
+        "manufacturer": "Philips",
+        "model": "M8000",
+        "operating_mode": 0x2000,
+        "application_area": "AREA_OPERATING_ROOM",
+    }
+    assert client.demo_mode is True
+
+
+def test_demo_mode_unknown_before_association():
+    assert make_client().demo_mode is None
+
+
+def test_demo_mode_off():
+    client = make_client()
+    client.monitor = {"operating_mode": 0x0080}
+    assert client.demo_mode is False
+
+
+# -- wave priority list ------------------------------------------------------
+
+
+def priority_list_reply(codec, wave_codes, numeric_codes=(), command=0x0003):
+    """A Get (or, with command 5, Set) Priority List result (PIPG p. 63-64)."""
+    import struct
+
+    def text_id_list(codes):
+        body = b"".join(codes)
+        return struct.pack(">HH", len(codes), len(body)) + body
+
+    def attribute(name, value):
+        return codec.DataKeys["OIDType"][name] + struct.pack(">H", len(value)) + value
+
+    attributes = attribute(
+        "NOM_ATTR_POLL_RTSA_PRIO_LIST", text_id_list(list(wave_codes))
+    ) + attribute("NOM_ATTR_POLL_NU_PRIO_LIST", text_id_list(list(numeric_codes)))
+    attribute_list = struct.pack(">HH", 2, len(attributes)) + attributes
+    get_result = struct.pack(">HHH", 0x0021, 0, 0) + attribute_list
+    rors = struct.pack(">HHH", 1, command, len(get_result)) + get_result
+    return b"\xe1\x00\x00\x02" + struct.pack(">HH", 0x0002, len(rors)) + rors
+
+
+PLETH = b"\x00\x02\x4b\xb4"
+ABP = b"\x00\x02\x4a\x14"
+HR = b"\x00\x02\x41\x82"
+
+
+def set_result(codec, wave_codes):
+    return priority_list_reply(codec, wave_codes, command=0x0005)
+
+
+def test_rejected_waves_are_reported():
+    client = make_client()
+    # The Get reply names only Pleth as a wave, and ABP as a *numeric*, which
+    # must not count as accepted.
+    client.socket.incoming = [
+        set_result(client.codec, [PLETH, ABP]),
+        priority_list_reply(client.codec, [PLETH], [ABP, HR]),
+    ]
+    with pytest.warns(UserWarning, match="did not accept 1 of 2"):
+        client.set_wave_priority([PLETH, ABP])
+    assert client.rejected_waves == [ABP]
+
+
+def test_accepted_waves_raise_no_warning(recwarn):
+    client = make_client()
+    client.socket.incoming = [
+        set_result(client.codec, [PLETH, ABP]),
+        priority_list_reply(client.codec, [PLETH, ABP]),
+    ]
+    client.set_wave_priority([int.from_bytes(PLETH, "big"), ABP])
+    assert client.rejected_waves == []
+    assert not [w for w in recwarn if "accept" in str(w.message)]
+
+
+def test_no_verification_when_disabled():
+    client = make_client()
+    client.socket.incoming = [set_result(client.codec, [PLETH])]
+    assert client.set_wave_priority([PLETH], verify=False) is not None
+    assert len(client.socket.sent) == 1  # no Get request
