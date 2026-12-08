@@ -3,19 +3,210 @@ Copyright (c) 2015-2016, Uday Agrawal, Adewole Oyalowo, Asaad Lab under MIT Lice
 project at < https://bitbucket.org/asaadneurolab/pymind/ > .
 
 author: uagrawal, 4/21/16
+
+MIB/RS232 transport, "Fixed Baudrate Protocol" (Data Export Interface
+Programming Guide rev. G.0, printed pages 30-31).
+
+A frame on the wire is::
+
+    BOF | protocol_id | msg_type | length (u16 BE) | message | FCS (u16 LE) | EOF
+
+``length`` counts the message only, before transparency. The FCS is the
+CRC-CCITT of IrLAP/PPP (reflected polynomial 0x8408, initial 0xFFFF, ones'
+complement), computed over the header and the message and sent low byte first.
+Transparency applies to everything between BOF and EOF, FCS included: each
+``0xC0``, ``0xC1`` or ``0x7D`` becomes ``0x7D`` followed by the byte XOR
+``0x20``. An escape byte directly followed by EOF aborts the frame.
+
+The framing is split out of the socket (:func:`encode_frame`, :class:`Deframer`)
+so it can be tested without a serial port.
 """
 
 import struct
-
-import serial
-
-import glob
+import time
+from collections import deque
 
 from intellipy.Sockets import Socket
+
+BOF = 0xC0
+EOF = 0xC1
+ESCAPE = 0x7D
+ESCAPE_XOR = 0x20
+_ESCAPED = (BOF, EOF, ESCAPE)
+
+#: FrameHdr.protocol_id for Data Export.
+PROTOCOL_DATA_EXPORT = 0x11
+#: FrameHdr.msg_type for association control and Data Export commands.
+MSG_TYPE_DATA_EXPORT = 0x01
+
+#: Largest MTU negotiable on MIB/RS232 (p. 71); 1364 on the LAN.
+MAX_MTU = 1000
+
+#: Past this many unescaped bytes we are reading noise, not a frame (an EOF
+#: was probably lost).
+MAX_FRAME_SIZE = 4096
+
+#: The monitor processes at most 4 frames per 128 ms and silently ignores the
+#: rest (p. 30). Sends are throttled to 4 frames per window, with the window
+#: widened for margin.
+FRAMES_PER_WINDOW = 4
+WINDOW_SECONDS = 0.160
+
+
+def fcs16(data):
+    """Frame check sequence of `data`, as it goes on the wire.
+
+    Parameters
+    ----------
+    data: bytes
+        Frame header and message.
+
+    Returns
+    -------
+    int
+        The complemented CRC, to be packed little-endian.
+
+    """
+    fcs = 0xFFFF
+    for byte in data:
+        fcs ^= byte
+        for _ in range(8):
+            fcs = (fcs >> 1) ^ 0x8408 if fcs & 1 else fcs >> 1
+    return fcs ^ 0xFFFF
+
+
+def _escape(data):
+    """Apply transparency to `data`."""
+    out = bytearray()
+    for byte in data:
+        if byte in _ESCAPED:
+            out += bytes((ESCAPE, byte ^ ESCAPE_XOR))
+        else:
+            out.append(byte)
+    return out
+
+
+def encode_frame(message):
+    """Wrap a Data Export message in a serial frame.
+
+    Parameters
+    ----------
+    message: bytes
+        The message, as produced by the codec.
+
+    Returns
+    -------
+    bytes
+        The frame, BOF and EOF included, ready to write to the port.
+
+    """
+    body = struct.pack(">BBH", PROTOCOL_DATA_EXPORT, MSG_TYPE_DATA_EXPORT, len(message))
+    body += bytes(message)
+    body += struct.pack("<H", fcs16(body))
+    return bytes((BOF,)) + bytes(_escape(body)) + bytes((EOF,))
+
+
+class Deframer:
+    """Turn a serial byte stream into Data Export messages.
+
+    Feed it bytes as they arrive, in chunks of any size; it returns the
+    complete, verified messages they finish. A damaged frame is never returned:
+    it is counted in :attr:`errors` and dropped. An intact frame of another
+    protocol or message type is counted in :attr:`ignored` and dropped too
+    (p. 31: unknown frames are to be ignored).
+
+    Attributes
+    ----------
+    frames: int
+        Messages delivered.
+
+    errors: int
+        Frames rejected: bad FCS, wrong length, aborted, oversized, or cut
+        short by a new BOF.
+
+    ignored: int
+        Intact frames whose protocol_id or msg_type is not Data Export.
+
+    last_error: str
+        Why the most recent frame was rejected.
+
+    """
+
+    def __init__(self):
+        self._buffer = bytearray()
+        self._in_frame = False
+        self._escaped = False
+        self.frames = 0
+        self.errors = 0
+        self.ignored = 0
+        self.last_error = ""
+
+    def _reject(self, reason):
+        self.errors += 1
+        self.last_error = reason
+
+    def feed(self, data):
+        """Consume `data`; return the list of messages it completed."""
+        messages = []
+        for byte in data:
+            if byte == BOF:
+                if self._in_frame and self._buffer:
+                    self._reject("new frame before the end of the previous one")
+                self._buffer.clear()
+                self._in_frame, self._escaped = True, False
+            elif not self._in_frame:
+                continue  # noise between frames
+            elif byte == EOF:
+                self._in_frame = False
+                if self._escaped:
+                    self._reject("frame aborted by the sender")
+                else:
+                    message = self._check(bytes(self._buffer))
+                    if message is not None:
+                        self.frames += 1
+                        messages.append(message)
+                self._buffer.clear()
+                self._escaped = False
+            elif byte == ESCAPE:
+                self._escaped = True
+            else:
+                self._buffer.append(byte ^ ESCAPE_XOR if self._escaped else byte)
+                self._escaped = False
+                if len(self._buffer) > MAX_FRAME_SIZE:
+                    self._reject(f"frame longer than {MAX_FRAME_SIZE} bytes")
+                    self._buffer.clear()
+                    self._in_frame = False
+        return messages
+
+    def _check(self, body):
+        """Verify an unescaped frame body; return its message or None."""
+        if len(body) < 6:
+            self._reject(f"frame too short ({len(body)} bytes)")
+            return None
+
+        received = struct.unpack_from("<H", body, len(body) - 2)[0]
+        computed = fcs16(body[:-2])
+        if received != computed:
+            self._reject(f"bad FCS (received 0x{received:04X}, computed 0x{computed:04X})")
+            return None
+
+        protocol_id, msg_type, length = struct.unpack_from(">BBH", body, 0)
+        message = body[4:-2]
+        if protocol_id != PROTOCOL_DATA_EXPORT or msg_type != MSG_TYPE_DATA_EXPORT:
+            self.ignored += 1
+            return None
+        if length != len(message):
+            self._reject(f"length field says {length}, frame holds {len(message)}")
+            return None
+        return message
 
 
 class RS232(Socket.Socket):
     """Methods to engage in RS232 connection with monitor
+
+    The port is set to 8N1 without flow control (p. 30). The monitor must be
+    configured for a fixed baud rate ("Fix 115200" or "Fix 19200"); AutoSpeed
+    is not supported.
 
     Parameters
     ----------
@@ -23,344 +214,82 @@ class RS232(Socket.Socket):
         Serial device name
 
     timeout: float
-        Seconds to wait for serial input before giving up on a frame
+        Seconds `receive` waits for a complete message before returning ``b""``.
+
+    baudrate: int
+        115200 or 19200, matching the monitor's setting.
+
     """
 
-    def __init__(self, device, timeout=5):
+    def __init__(self, device, timeout=5, baudrate=115200):
         super().__init__()
-        # Create Serial Port
-        try:
-            self.socket = serial.Serial(
-                port=device,
-                baudrate=115200,
-                bytesize=serial.EIGHTBITS,
-                parity=serial.PARITY_NONE,
-                stopbits=serial.STOPBITS_ONE,
-                timeout=timeout,
-            )
+        import serial
 
-            # Create CRC16 Table
-            self.CRCTable = self.getCRCTable()
+        self.timeout = timeout
+        self.deframer = Deframer()
+        self._pending = deque()
+        self._sent_at = deque(maxlen=FRAMES_PER_WINDOW)
 
-            print("Serial Port Opened.")
-
-        except:
-            print("Serial Port Not Detected")
+        self.socket = serial.Serial(
+            port=device,
+            baudrate=baudrate,
+            bytesize=serial.EIGHTBITS,
+            parity=serial.PARITY_NONE,
+            stopbits=serial.STOPBITS_ONE,
+            timeout=0.05,
+        )
 
     def bind(self):
         """Binds port to given address (not used in serial)"""
         pass
 
     def set_timeout(self, timeout):
-        """Bound how long `receive` waits for serial input.
+        """Bound how long `receive` waits for a message.
 
         Parameters
         ----------
         timeout: float or None
-            Seconds to wait, or None to block indefinitely.
+            Seconds to wait, or None to wait indefinitely.
 
         """
         self.timeout = timeout
-        if hasattr(self, "socket"):
-            self.socket.timeout = timeout
 
     def send(self, message):
-        """Sends the finalized message to the monitor"""
-        self.socket.write(self.frameCheckWrite(message))
+        """Frame `message` and write it, throttled to the monitor's rate limit."""
+        if len(self._sent_at) == FRAMES_PER_WINDOW:
+            wait = self._sent_at[0] + WINDOW_SECONDS - time.monotonic()
+            if wait > 0:
+                time.sleep(wait)
+        self._sent_at.append(time.monotonic())
+        self.socket.write(encode_frame(message))
 
     def receive(self):
-        """Takes in input from serial port and strings into messages
-        based on start bit (0xC0) and stop bit (0xC1)
-
-        will stop after reading in one message
+        """Return the next verified message, or ``b""`` if none arrives in time.
 
         Returns
         -------
-        finalMessage: bytearray
-            byte message to be passed on to parser
+        bytes
+            One Data Export message, without framing.
 
         """
-
-        # initialize message
-        message = bytearray()
-
-        # initialize boolean
-        messageNotDone = True
-
-        # read in current byte
-        currentByte = self.socket.read(1)
-
-        # Loop to read in entire message
-        if currentByte == b"\xc0":
-            message = message + currentByte
-
-            while messageNotDone:
-                messageByte = self.socket.read(1)
-
-                if messageByte != b"\xc1":
-                    message = message + messageByte
-                else:
-                    message = message + messageByte
-                    messageNotDone = False
-
-            # Frame check message
-            finalMessage = self.frameCheckRead(bytes(message))
-
-        # If not at start bit return nothing
-        else:
-            finalMessage = b""
-
-        return finalMessage
+        deadline = None if self.timeout is None else time.monotonic() + self.timeout
+        while not self._pending:
+            if deadline is not None and time.monotonic() >= deadline:
+                return b""
+            chunk = self.socket.read(max(1, self.socket.in_waiting))
+            if chunk:
+                self._pending.extend(self.deframer.feed(chunk))
+        return self._pending.popleft()
 
     def close(self):
-        """Closes socket"""
-
-        if hasattr(self, "socket"):
-            self.socket.close()
-            print("Serial Port Closed.")
+        """Closes the serial port. Safe to call more than once."""
+        port = getattr(self, "socket", None)
+        if port is not None and port.is_open:
+            port.close()
 
     def __del__(self):
         """Deletes socket"""
         self.close()
-
-    # Returns value from uint16 binary
-    def get16(self, data):
-        """Returns value from uint16 binary
-
-        Parameters
-        ----------
-        data: uint16 bytes
-            value to be unpacked
-
-        Returns
-        -------
-        unpacked uint16 bytes: int
-
-        """
-        return struct.unpack(">H", data)[0]
-
-    # Returns uint16 binary from value
-    def set16(self, data):
-        """Returns uint16 binary from value
-
-        Parameters
-        ----------
-        data: uint16 int
-            value to be packed
-
-        Returns
-        -------
-        packed uint16 int: bytearray
-
-        """
-        return bytearray(struct.pack(">H", data))
-
-    # create CRC16 table
-    def getCRCTable(self):
-        """generates table used in CRC16 calculations (as defined in manual)
-
-        Returns
-        -------
-        table: list
-            table of 16 bit numbers
-
-        """
-
-        table = list()
-
-        for i in range(0, 256):
-            x = i
-            for _ in range(0, 8):
-                if x & 1:
-                    x = (x >> 1) ^ 0x8408
-                else:
-                    x = x >> 1
-
-            table.append(x & 0xFFFF)
-
-        return table
-
-    # get CRC16
-    def getCRC16(self, message, table):
-        """generates CRC16 as defined by manual
-
-        Parameters
-        ----------
-        message: bytes
-            message to be converted
-
-        table: list
-            CRCTable
-
-        Returns
-        -------
-
-        fcs: bytes
-            frame check sequenced message
-
-        returns: fcs - 16 bit crc code
-        """
-        length = len(message)
-        fcs = 0xFFFF
-
-        for i in range(0, length):
-            fcs = (fcs >> 8) ^ table[(fcs ^ message[i]) & 0xFF]
-
-        # One's Complement
-        fcs = ~fcs & 0xFFFF
-
-        # Byte Swap
-        fcs = struct.pack("<H", fcs)
-
-        return fcs
-
-    # write transparency check
-    def writeTransparencyCheck(self, message):
-        """performs transparency check on written messages as defined by manual
-
-        Parameters
-        ----------
-        message: bytes
-            message to be converted
-
-        Returns
-        -------
-
-        message: bytes
-            bytes to be sent to monitor
-
-        """
-        # iterate through each byte for start, stop, esc bytes
-        for i in range(1, len(message) - 1):
-            if message[i] == 0xC0 or message[i] == 0xC1 or message[i] == 0x7D:
-                replace_byte = message[i] ^ 0x20
-                message[i] = 0x7D
-                message.insert(i + 1, replace_byte)
-
-        return message
-
-    # read transparency check
-    def readTransparencyCheck(self, message):
-        """performs transparency check on written messages as defined by manual
-
-        Parameters
-        ----------
-        message: bytes
-            message to be converted
-
-        Returns
-        -------
-
-        message: bytes
-            bytes ready to be read
-
-        """
-
-        if type(message) != bytearray:
-            message = bytearray(message)
-
-        # store (index, bin) in these lists
-        indices = []
-
-        # iterate through message and store indices of 0xc1,0xc0,0x7d
-        for i in range(0, len(message)):
-            if message[i] == 0x7D:
-                if message[i + 1] == 0xC0 ^ 0x20:
-                    indices.append((i, 192))  # 0xc0 = 192
-                elif message[i + 1] == 0xC1 ^ 0x20:
-                    indices.append((i, 193))  # 0xc1 = 193
-                elif message[i + 1] == 0x7D ^ 0x20:
-                    indices.append((i, 125))  # 0x7d = 125
-
-        # Sort indices
-        sortedIndices = sorted(indices, reverse=True)
-
-        # Iterate through list and change message
-        for value in sortedIndices:
-            if value[1] == 192:
-                message[value[0] : value[0] + 2] = b"\xc0"
-            elif value[1] == 193:
-                message[value[0] : value[0] + 2] = b"\xc1"
-            elif value[1] == 125:
-                message[value[0] : value[0] + 2] = b"\x7d"
-
-        return bytes(message)
-
-    # Adds header, fcs, transparency check to messages
-    def frameCheckWrite(self, message):
-        """Takes message and adds beginning of frame, header, fcs, end of frame,
-        as well as performs transparency check
-
-        Frame = (BOF,Hdr,Hdr_len,message,FCS,EOF)
-
-        Parameters
-        ----------
-        message: bytes
-            message to be converted
-
-        Returns
-        -------
-
-        finalMessage: bytes
-            final message to be sent to monitor
-
-        """
-
-        BOF = bytearray(b"\xc0")
-
-        Hdr = bytearray(b"\x11\x01")
-
-        Hdr_len = self.set16(len(message))
-
-        FCS = bytearray(self.getCRC16(Hdr + Hdr_len + message, self.CRCTable))
-
-        EOF = bytearray(b"\xc1")
-
-        finalMessage = self.writeTransparencyCheck(
-            BOF + Hdr + Hdr_len + message + FCS + EOF
-        )
-        return finalMessage
-
-    # Reads in and interprets framing of messages
-    def frameCheckRead(self, message):
-        """Reads in messages and strips BOF, Hdr, FCS, EOF,
-        so it can be read by IntellivueData.readData
-
-        Also checks FCS to ensure proper format
-
-        Parameters
-        ----------
-        message: bytes
-            message to be converted
-
-        Returns
-        -------
-        finalMessage: bytes
-            final message to be read
-
-        """
-
-        # Check for start bit and correct protocol id
-        if message[0:3] == b"\xc0\x11\x01":
-            # Transparency Check (not including start, stop)
-            message = self.readTransparencyCheck(message[1:-1])
-
-            # Length, CRC calculations
-            length = self.get16(message[2:4])
-            givenCRC = message[4 + length : 6 + length]
-            validatedCRC = self.getCRC16(message[: 4 + length], self.CRCTable)
-
-            # Check that CRC's match up, otherwise ignore message
-            if givenCRC == validatedCRC:
-                finalMessage = message[4 : 4 + length]
-            # If they are not the same, output CRC mismatch
-            else:
-                finalMessage = b""
-
-        else:
-            print("Incorrect framing...")
-
-        return finalMessage
 
 
 if __name__ == "__main__":
