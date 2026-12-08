@@ -77,6 +77,9 @@ STREAM_POLLS = (
 POLL_PROFILE_WITH_ENUM = "POLL1SECANDWAVEANDENUMANDLISTANDDYN"
 POLL_PROFILE_WITHOUT_ENUM = "POLL1SECANDWAVEANDLISTANDDYN"
 
+#: Largest MTU negotiable per transport (PIPG p. 71).
+MAX_MTU = {"udp": 1364, "rs232": 1000}
+
 #: Seconds of margin subtracted from the negotiated keep-alive period.
 KEEP_ALIVE_MARGIN = 5.0
 
@@ -393,13 +396,16 @@ class IntellivueClient:
         if self.transport == "udp":
             self._await_connect_indication()
 
+        mtu = MAX_MTU[self.transport]
         self.socket.send(
             self.codec.writeData(
                 "AssociationRequest",
                 {
                     "PollProfileExtOptions": POLL_PROFILE_WITH_ENUM
                     if self.request_enumerations
-                    else POLL_PROFILE_WITHOUT_ENUM
+                    else POLL_PROFILE_WITHOUT_ENUM,
+                    "max_mtu_rx": mtu,
+                    "max_mtu_tx": mtu,
                 },
             )
         )
@@ -459,7 +465,7 @@ class IntellivueClient:
                 self.granted_poll_options = _granted_poll_options(profile)
 
             elif message_type == "MDSCreateEvent":
-                create_event, parameters = self.codec.readData(message)
+                create_event = self._acknowledge_create_event(message)
                 attributes = create_event["MDSCreateInfo"]["MDSAttributeList"][
                     "AttributeList"
                 ]["AVAType"]
@@ -469,12 +475,6 @@ class IntellivueClient:
                 self.relative_initial_time = attributes["NOM_ATTR_TIME_REL"][
                     "AttributeValue"
                 ]["RelativeTime"]
-
-                # The create event must be acknowledged or the monitor keeps
-                # re-announcing itself instead of accepting polls.
-                self.socket.send(
-                    self.codec.writeData("MDSCreateEventResult", parameters)
-                )
                 if response is not None:
                     return
 
@@ -482,6 +482,18 @@ class IntellivueClient:
                 raise AssociationError(f"monitor sent {message_type}")
 
         raise AssociationError("association was not completed before timeout")
+
+    def _acknowledge_create_event(self, message):
+        """Confirm an MDS create event and return it decoded.
+
+        Every create event must be confirmed, including repeats that arrive
+        after the association is up: unconfirmed, the monitor re-sends it a
+        few times and then aborts, about 10 s later. It also will not honour a
+        release request while a create event is pending.
+        """
+        create_event, parameters = self.codec.readData(message)
+        self.socket.send(self.codec.writeData("MDSCreateEventResult", parameters))
+        return create_event
 
     def close(self):
         """Release the association and close the socket.
@@ -511,8 +523,13 @@ class IntellivueClient:
                 message = self.socket.receive()
             except TimeoutError:
                 continue
-            if message and self.codec.getMessageType(message) in message_types:
+            if not message:
+                continue
+            message_type = self.codec.getMessageType(message)
+            if message_type in message_types:
                 return True
+            if message_type == "MDSCreateEvent":
+                self._acknowledge_create_event(message)
         return False
 
     # -- discovery and subscription -----------------------------------------
@@ -730,7 +747,9 @@ class IntellivueClient:
 
                 if message_type == "AssociationAbort":
                     break
-                if message_type in POLL_REPLY_TYPES:
+                if message_type == "MDSCreateEvent":
+                    self._acknowledge_create_event(message)
+                elif message_type in POLL_REPLY_TYPES:
                     yield from self._decode_poll_reply(self.codec.readData(message))
 
             if self.keep_alive_time and time.monotonic() - last_sent > keep_alive_period:

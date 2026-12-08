@@ -1202,9 +1202,11 @@ class IntellivueData(object):
             "StartupMode": "HOT_START",
             "PollProfileRevision": "POLL_PROFILE_REV_0",
             "RelativeTime": 480000,
-            "max_mtu_rx": 1400,
+            # Largest MTU negotiable on the LAN (p. 71); MIB/RS232 allows
+            # at most 1000, which the client sets for that transport.
+            "max_mtu_rx": 1364,
             "max_bw_tx": "NoEstimationPossible",
-            "max_mtu_tx": 1400,
+            "max_mtu_tx": 1364,
             "PollProfileOptions": "P_OPT_DYN_CREATE_AND_DELETE",
             "PollProfileExtOptions": "POLL1SECANDWAVEANDLISTANDDYN",
         }
