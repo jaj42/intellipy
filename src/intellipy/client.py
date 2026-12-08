@@ -23,16 +23,34 @@ original project already expect:
 =============== =============================================================
 kind            keys
 =============== =============================================================
-``numeric``     ``kind``, ``label``, ``handle``, ``time``, ``value``, ``unit``
+``numeric``     ``kind``, ``label``, ``handle``, ``time``, ``value``, ``unit``,
+                ``measurement_state``, ``valid``
 ``wave``        ``kind``, ``label``, ``object_label``, ``handle``, ``time``
-                (list), ``wave`` (list), ``unit``, ``sampling_rate``
+                (list), ``wave`` (list), ``unit``, ``sampling_rate``,
+                ``measurement_state``, ``valid``, ``markers`` (list)
 ``alarm``       ``kind``, ``label``, ``handle``, ``time``, ``code``,
                 ``source``, ``alarm_type``, ``state``, ``text``
 ``enumeration`` ``kind``, ``label``, ``handle``, ``time``, ``state``,
-                ``physio_id``, ``value``, ``unit``, ``measurement_state``
+                ``physio_id``, ``value``, ``unit``, ``measurement_state``,
+                ``valid``
+``gap``         ``kind``, ``label`` (the polled object class), ``time``,
+                ``expected``, ``received``, ``lost``
 =============== =============================================================
 
 Times are seconds elapsed since the association's relative time origin.
+
+``measurement_state`` is the ``MeasurementState`` bit field as an int.
+``valid`` is true only when none of its high-byte bits is set (PIPG p. 87),
+so values flagged INVALID, QUESTIONABLE, UNAVAILABLE, CALIBRATION_ONGOING,
+TEST_DATA or DEMO_DATA are not valid; a numeric that is NaN is not valid either.
+
+``markers`` holds, for each wave sample, a tuple naming the conditions the
+monitor flagged on it: ``"invalid"``, ``"pacer"``, ``"defib"``,
+``"saturation"``, ``"qrs"``. Most are empty. The marker bits are masked off
+the sample before it is scaled.
+
+A ``gap`` sample reports poll results lost in transit, detected from their
+sequence numbers; ``lost`` results are missing before the one received.
 
 Only the UDP path can be verified against the reference capture; the RS232
 path mirrors it structurally but is untested here (see the docs).
@@ -77,6 +95,27 @@ STREAM_POLLS = (
 POLL_PROFILE_WITH_ENUM = "POLL1SECANDWAVEANDENUMANDLISTANDDYN"
 POLL_PROFILE_WITHOUT_ENUM = "POLL1SECANDWAVEANDLISTANDDYN"
 
+#: A measurement is valid only if no bit of its state's high byte is set
+#: (INVALID, QUESTIONABLE, UNAVAILABLE, CALIBRATION_ONGOING, TEST_DATA,
+#: DEMO_DATA). PIPG p. 87.
+MEASUREMENT_STATE_INVALID_BITS = 0xFF00
+
+#: ``SaFlags`` bit: samples carry marker bits above their significant bits,
+#: which must be masked off before scaling (PIPG p. 83).
+SA_EXT_VAL_RANGE = 0x1000
+
+#: ``SaFixedValId`` names, as decoded, and the marker names reported per sample.
+WAVE_MARKERS = {
+    "SA_FIX_INVALID_MASK": "invalid",
+    "SA_FIX_PACER_MASK": "pacer",
+    "SA_FIX_DEFIB_MARKER_MASK": "defib",
+    "SA_FIX_SATURATION": "saturation",
+    "SA_FIX_QRS_MASK": "qrs",
+}
+
+#: Poll results carry a 16-bit ``sequence_no`` (PIPG p. 62).
+SEQUENCE_MODULUS = 0x10000
+
 #: Largest MTU negotiable per transport (PIPG p. 71).
 MAX_MTU = {"udp": 1364, "rs232": 1000}
 
@@ -91,6 +130,46 @@ class AssociationError(RuntimeError):
 def _is_leaf(value):
     """True for the dict entries that are real children, not `count`/`length`."""
     return isinstance(value, dict)
+
+
+def _flag_bits(codec, key, value):
+    """A 16-bit flag field as an int, however the codec rendered it.
+
+    The codec names a value that matches exactly one known flag (``"DEMO_DATA"``)
+    and leaves any other combination as a plain int.
+    """
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        raw = codec.DataKeys.get(key, {}).get(value)
+        if isinstance(raw, bytes):
+            return int.from_bytes(raw, "big")
+    return 0
+
+
+def _measurement_state(codec, value):
+    """``(bits, valid)`` for a decoded ``MeasurementState``."""
+    bits = _flag_bits(codec, "MeasurementState", value)
+    return bits, not bits & MEASUREMENT_STATE_INVALID_BITS
+
+
+def _is_number(value):
+    """False for the codec's string stand-ins for NaN, infinities and NRes."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _fixed_values(spec):
+    """``{marker name: value}`` from a decoded ``SaFixedValSpec16``."""
+    markers = {}
+    for entry in spec.values():
+        if not _is_leaf(entry):
+            continue
+        entry = entry.get("SaFixedValSpecEntry16", {})
+        name = WAVE_MARKERS.get(entry.get("SaFixedValId"))
+        value = entry.get("sa_fixed_val")
+        if name and isinstance(value, int):
+            markers[name] = value
+    return markers
 
 
 def _scale_factors(scale_range_spec):
@@ -354,12 +433,18 @@ class IntellivueClient:
         self.relative_initial_time = 0
         self.granted_poll_options = set()
 
+        self._reset_decoder_state()
+
+    def _reset_decoder_state(self):
+        """Forget what earlier poll results taught about the monitor's objects."""
         # Object metadata (label, and for waves the sampling rate and scaling)
         # arrives once, in the first poll cycle; later cycles carry bare values.
         # Cache it by handle so those can still be decoded and labelled.
         self._wave_info = {}
         self._numeric_labels = {}
         self._enum_labels = {}
+        # Last poll result sequence number seen, per polled object class.
+        self._sequence = {}
 
     # -- connection lifecycle ------------------------------------------------
 
@@ -816,8 +901,44 @@ class IntellivueClient:
         if parser is None:
             return
 
+        gap = self._check_sequence(oid_class, reply.get("sequence_no"), timestamp)
+        if gap is not None:
+            yield gap
+
         for _, observation in _iter_observations(message):
             yield from parser(observation, timestamp)
+
+    def _check_sequence(self, oid_class, sequence_no, timestamp):
+        """Spot lost poll results; return a ``gap`` sample, or None.
+
+        Each extended poll result carries a ``sequence_no``: 0 when the monitor
+        accepts the request, then one more per periodic result, modulo 2**16
+        (PIPG p. 62). The messages of one linked (multi-part) result share a
+        number. A jump means results were lost on the way. A return to 0 means
+        the poll was restarted, which is not a loss.
+        """
+        if not isinstance(sequence_no, int):
+            return None
+
+        last = self._sequence.get(oid_class)
+        if sequence_no == last:
+            return None
+        self._sequence[oid_class] = sequence_no
+        if last is None or sequence_no == 0:
+            return None
+
+        expected = (last + 1) % SEQUENCE_MODULUS
+        lost = (sequence_no - expected) % SEQUENCE_MODULUS
+        if not lost:
+            return None
+        return {
+            "kind": "gap",
+            "label": str(oid_class),
+            "time": timestamp,
+            "expected": expected,
+            "received": sequence_no,
+            "lost": lost,
+        }
 
     def _parse_numerics(self, observation, timestamp):
         """Yield numeric samples from one ``ObservationPoll``.
@@ -839,14 +960,7 @@ class IntellivueClient:
 
         single = _attribute_value(attributes, "NOM_ATTR_NU_VAL_OBS").get("NuObsValue")
         if isinstance(single, dict):
-            yield {
-                "kind": "numeric",
-                "label": str(label),
-                "handle": handle,
-                "time": timestamp,
-                "value": single.get("FLOATType"),
-                "unit": single.get("UNITType"),
-            }
+            yield self._numeric_sample(str(label), handle, timestamp, single)
 
         compound = _attribute_value(attributes, "NOM_ATTR_NU_CMPD_VAL_OBS").get(
             "NuObsValCmp", {}
@@ -857,14 +971,24 @@ class IntellivueClient:
                     continue
                 value = entry.get("NuObsValue", {})
                 scada_type = value.get("SCADAType", "")
-                yield {
-                    "kind": "numeric",
-                    "label": f"{label}_{str(scada_type).split('_')[-1]}",
-                    "handle": handle,
-                    "time": timestamp,
-                    "value": value.get("FLOATType"),
-                    "unit": value.get("UNITType"),
-                }
+                yield self._numeric_sample(
+                    f"{label}_{str(scada_type).split('_')[-1]}", handle, timestamp, value
+                )
+
+    def _numeric_sample(self, label, handle, timestamp, value):
+        """Build one numeric sample from a decoded ``NuObsValue``."""
+        number = value.get("FLOATType")
+        state, valid = _measurement_state(self.codec, value.get("MeasurementState"))
+        return {
+            "kind": "numeric",
+            "label": label,
+            "handle": handle,
+            "time": timestamp,
+            "value": number,
+            "unit": value.get("UNITType"),
+            "measurement_state": state,
+            "valid": valid and _is_number(number),
+        }
 
     def _remember_wave_info(self, observation):
         """Cache scaling/sampling metadata for a waveform object.
@@ -898,10 +1022,52 @@ class IntellivueClient:
         if sample_period:
             info["sampling_rate"] = TICKS_PER_SECOND / sample_period
 
-    def _wave_sample(self, handle, label, values, timestamp):
+        spec = _attribute_value(attributes, "NOM_ATTR_SA_SPECN").get("SaSpec")
+        if isinstance(spec, dict):
+            flags = _flag_bits(self.codec, "SaFlags", spec.get("SaFlags"))
+            info["extended_range"] = bool(flags & SA_EXT_VAL_RANGE)
+            bits = spec.get("SampleType", {}).get("significant_bits")
+            if isinstance(bits, int) and 0 < bits <= 16:
+                info["value_mask"] = (1 << bits) - 1
+
+        fixed = _attribute_value(attributes, "NOM_ATTR_SA_FIXED_VAL_SPECN").get(
+            "SaFixedValSpec16"
+        )
+        if isinstance(fixed, dict):
+            info["fixed_values"] = _fixed_values(fixed)
+
+    def _split_samples(self, info, values):
+        """Separate marker bits from sample values.
+
+        ``SaFixedValSpec16`` gives one bit mask per marker (invalid sample,
+        pacer spike, defibrillation, saturation, QRS trigger); a sample carries
+        a marker when every bit of its mask is set. With ``SA_EXT_VAL_RANGE``,
+        the bits above the significant ones are masked off the value
+        (PIPG p. 83-84).
+
+        Returns
+        -------
+        (values, markers): list of int, list of tuple of str
+            ``markers`` holds the marker names set on each sample, an empty
+            tuple for most.
+        """
+        fixed = info.get("fixed_values", {})
+        markers = [
+            tuple(name for name, mask in fixed.items() if value & mask == mask)
+            for value in values
+        ]
+
+        mask = info.get("value_mask")
+        if mask is not None and info.get("extended_range"):
+            values = [value & mask for value in values]
+        return values, markers
+
+    def _wave_sample(self, handle, label, values, timestamp, state=None):
         """Build one wave sample, scaling values and timestamping each point."""
         info = self._wave_info.get(handle, {})
         a, b = info.get("conversion", (1.0, 0.0))
+        values, markers = self._split_samples(info, values)
+        state, valid = _measurement_state(self.codec, state)
         sampling_rate = info.get("sampling_rate")
 
         if sampling_rate:
@@ -922,6 +1088,9 @@ class IntellivueClient:
             "wave": [a * value + b for value in values],
             "unit": info.get("unit"),
             "sampling_rate": sampling_rate,
+            "measurement_state": state,
+            "valid": valid,
+            "markers": markers,
         }
 
     def _parse_waves(self, observation, timestamp):
@@ -937,7 +1106,13 @@ class IntellivueClient:
             values = single.get("PhysioValue", {}).get("VariableData", {}).get("value")
             if values is not None:
                 label = info.get("label") or single.get("SCADAType")
-                yield self._wave_sample(handle, str(label), list(values), timestamp)
+                yield self._wave_sample(
+                    handle,
+                    str(label),
+                    list(values),
+                    timestamp,
+                    single.get("MeasurementState"),
+                )
 
         compound = _attribute_value(attributes, "NOM_ATTR_SA_CMPD_VAL_OBS").get(
             "SaObsValueCmp", {}
@@ -955,7 +1130,11 @@ class IntellivueClient:
                 # Compound waves are identified by SCADA type, not by the
                 # object label, which they share.
                 yield self._wave_sample(
-                    handle, str(value.get("SCADAType")), list(values), timestamp
+                    handle,
+                    str(value.get("SCADAType")),
+                    list(values),
+                    timestamp,
+                    value.get("MeasurementState"),
                 )
 
     def _parse_enumerations(self, observation, timestamp):
@@ -986,6 +1165,9 @@ class IntellivueClient:
         union = enum_value.get("EnumVal", {})
         measured = union.get("EnumObjIdVal", {})
         state = union.get("enum_obj_id", measured.get("enum_obj_id"))
+        measurement_state, valid = _measurement_state(
+            self.codec, enum_value.get("MeasurementState")
+        )
 
         yield {
             "kind": "enumeration",
@@ -997,7 +1179,8 @@ class IntellivueClient:
             "physio_id": enum_value.get("physio_id"),
             "value": measured.get("FLOATType"),
             "unit": measured.get("UNITType"),
-            "measurement_state": enum_value.get("MeasurementState"),
+            "measurement_state": measurement_state,
+            "valid": valid,
         }
 
     def _parse_alarms(self, observation, timestamp):

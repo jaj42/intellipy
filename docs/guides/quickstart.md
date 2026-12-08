@@ -14,10 +14,11 @@ writes:
 
 ```
 recording/
-  numerics.csv        time,label,handle,value,unit
+  numerics.csv        time,label,handle,value,unit,valid,measurement_state
   waves.jsonl         one JSON object per waveform block
   alarms.jsonl        one JSON object per active alarm, per poll cycle
   enumerations.jsonl  ECG rhythm / ectopic status changes
+  gaps.jsonl          poll results lost in transit (empty on a clean link)
   demographics.json   the patient record (see the warning below)
 ```
 

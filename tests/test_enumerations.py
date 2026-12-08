@@ -229,7 +229,7 @@ def test_client_yields_enumeration_samples(codec):
     client = IntellivueClient.__new__(IntellivueClient)  # no socket needed
     client.codec = codec
     client.relative_initial_time = 0
-    client._enum_labels = {}
+    client._reset_decoder_state()
 
     value = enum_obs_val(
         NOM_ECG_STAT_RHY, ENUM_OBJ_ID_CHOSEN, struct.pack(">H", NOM_ECG_SINUS_RHY)
@@ -265,7 +265,7 @@ def test_client_caches_labels_across_poll_cycles(codec):
     client = IntellivueClient.__new__(IntellivueClient)
     client.codec = codec
     client.relative_initial_time = 0
-    client._enum_labels = {}
+    client._reset_decoder_state()
 
     value = enum_obs_val(
         NOM_ECG_STAT_RHY, ENUM_OBJ_ID_CHOSEN, struct.pack(">H", NOM_ECG_SINUS_RHY)

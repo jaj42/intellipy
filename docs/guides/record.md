@@ -36,16 +36,23 @@ its clinical function.
 
 The example writes one file per sample kind, chosen to match the shape of the data:
 
-**`numerics.csv`** — one row per value, `time,label,handle,value,unit`. Numerics are
-flat and regular, so CSV is the right fit and the file opens in anything.
+**`numerics.csv`** — one row per value, `time,label,handle,value,unit,valid,measurement_state`.
+Numerics are flat and regular, so CSV is the right fit and the file opens in anything.
+`valid` is false when the monitor flags the value (invalid, questionable, unavailable,
+calibrating, test or **demo** data) or when it is NaN; filter on it before analysis.
 
 **`waves.jsonl`** — one JSON object per *block*, not per sample:
 
 ```json
 {"kind": "wave", "label": "NOM_ECG_ELEC_POTL_II", "object_label": "ECG Lead MCL",
  "handle": 686, "time": [12.372, 12.374], "wave": [-0.04, -0.035],
- "unit": "mV ( milli-volt )"}
+ "unit": "mV ( milli-volt )", "sampling_rate": 500.0,
+ "measurement_state": 0, "valid": true, "markers": [[], ["pacer"]]}
 ```
+
+`markers` runs parallel to `wave`: the conditions the monitor flagged on each sample
+(`invalid`, `pacer`, `defib`, `saturation`, `qrs`). The marker bits have already been
+masked off the value.
 
 Keeping blocks intact preserves the arrival structure, and JSON Lines can be appended
 to and read back a line at a time. Flatten at analysis time:
@@ -65,6 +72,8 @@ the current alarm list, not transitions, so an alarm active for a minute appears
 times. De-duplicate on `(code, source, state)` if you want events.
 
 **`enumerations.jsonl`** — ECG rhythm and ectopic status.
+
+**`gaps.jsonl`** — one object per run of lost poll results; see *Gaps* below.
 
 **`demographics.json`** — the patient record, written once, separately. See
 {doc}`demographics`.
@@ -125,9 +134,11 @@ for sample in client.stream():
 Keep-alives are handled internally, paced off the last message *sent*, so a quiet
 monitor does not drop the association. Over a long run, expect:
 
-- **Gaps.** UDP loses packets; a lost block is gone, not retransmitted. Waveform
-  timestamps are the only reliable way to detect this — check for jumps rather than
-  assuming continuity.
+- **Gaps.** UDP loses packets; a lost block is gone, not retransmitted. Every
+  extended poll result carries a sequence number, and `stream()` yields a
+  `{"kind": "gap", "label": <object class>, "expected", "received", "lost"}` sample
+  when one jumps, before the samples of the result that revealed it. Waveforms arrive
+  every 256 ms, so `lost` × 0.256 s is the hole in each wave.
 - **Objects appearing and disappearing.** Plugging in a module adds objects mid-stream.
   New handles simply start showing up; re-enumerate if you need their metadata.
 - **Aborts.** An `AssociationAbort` ends the generator normally, not with an

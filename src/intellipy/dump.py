@@ -11,10 +11,11 @@ Recording runs until interrupted with Ctrl-C unless ``--duration`` bounds it.
 Waveforms are only recorded when asked for, by name (``--wave``) or wholesale
 (``--all-waves``); numerics, alarms and enumeration states always are.
 
-Five files are produced in ``--outdir``:
+Six files are produced in ``--outdir``:
 
 ``numerics.csv``
-    One row per numeric value: ``time,label,handle,value,unit``.
+    One row per numeric value:
+    ``time,label,handle,value,unit,valid,measurement_state``.
 
 ``waves.jsonl``
     One JSON object per waveform block, keeping the block's own time and
@@ -28,6 +29,10 @@ Five files are produced in ``--outdir``:
     These report a code rather than a number, so they do not fit the numeric
     CSV. Empty unless the monitor granted ``POLL_EXT_ENUM`` at association
     time (revision E.0 and later); check ``client.granted_poll_options``.
+
+``gaps.jsonl``
+    One JSON object per run of poll results lost in transit, detected from
+    their sequence numbers. Empty on a clean link.
 
 ``demographics.json``
     The patient record, written separately so that identifiers stay out of
@@ -152,12 +157,16 @@ class Recorder:
     interrupted with Ctrl-C keeps everything received up to that point.
     """
 
-    NUMERIC_FIELDS = ("time", "label", "handle", "value", "unit")
+    NUMERIC_FIELDS = (
+        "time", "label", "handle", "value", "unit", "valid", "measurement_state",
+    )
 
     def __init__(self, outdir):
         os.makedirs(outdir, exist_ok=True)
         self.outdir = outdir
-        self.counts = {"numeric": 0, "wave": 0, "alarm": 0, "enumeration": 0}
+        self.counts = {
+            "numeric": 0, "wave": 0, "alarm": 0, "enumeration": 0, "gap": 0,
+        }
 
         self._numeric_file = open(
             os.path.join(outdir, "numerics.csv"), "w", newline="", encoding="utf-8"
@@ -173,6 +182,7 @@ class Recorder:
         self._alarms = open(
             os.path.join(outdir, "alarms.jsonl"), "w", encoding="utf-8"
         )
+        self._gaps = open(os.path.join(outdir, "gaps.jsonl"), "w", encoding="utf-8")
         # Enumeration objects report states (ECG rhythm, ectopic status)
         # rather than numbers, so they get their own stream.
         self._enums = open(
@@ -197,6 +207,8 @@ class Recorder:
             self._write_json(self._alarms, sample)
         elif kind == "enumeration":
             self._write_json(self._enums, sample)
+        elif kind == "gap":
+            self._write_json(self._gaps, sample)
         else:
             return
         self.counts[kind] += 1
@@ -221,7 +233,10 @@ class Recorder:
         stream.flush()
 
     def close(self):
-        for stream in (self._numeric_file, self._waves, self._alarms, self._enums):
+        streams = (
+            self._numeric_file, self._waves, self._alarms, self._enums, self._gaps,
+        )
+        for stream in streams:
             stream.close()
 
 
@@ -277,6 +292,11 @@ def main(argv=None):
                 f"{recorder.counts['alarm']} alarms, "
                 f"{recorder.counts['enumeration']} enumeration states "
                 f"into {args.outdir}/"
+                + (
+                    f"; {recorder.counts['gap']} gaps in the stream"
+                    if recorder.counts["gap"]
+                    else ""
+                )
             )
 
     return 0
