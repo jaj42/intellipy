@@ -1741,7 +1741,7 @@ class IntellivueData(object):
         unit_filename = os.path.join(
             os.path.dirname(os.path.abspath(__file__)), "UNITTypes.txt"
         )
-        unit_file = codecs.open(unit_filename, "r", "utf-8")
+        unit_file = open(unit_filename, encoding="utf-8")
         labels = []
         numbers = []
         units = []

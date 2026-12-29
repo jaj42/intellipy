@@ -5,9 +5,12 @@ project at < https://bitbucket.org/asaadneurolab/pymind/ > .
 author: uagrawal, 4/21/16
 """
 
+import logging
 import socket
 
 from intellipy.Sockets import Socket
+
+log = logging.getLogger(__name__)
 
 
 class UDP(Socket.Socket):
@@ -63,7 +66,7 @@ class UDP(Socket.Socket):
 
     def bind(self):
         """Binds port to given address"""
-        print("Connecting to UDP Socket...")
+        log.debug("binding UDP socket to %s:%s", self.portAddress, self.portNumber)
         self.socket.bind((self.portAddress, self.portNumber))
 
     def send(self, message):
@@ -118,7 +121,7 @@ class UDP(Socket.Socket):
     def close(self):
         """closes socket"""
         self.socket.close()
-        print("UDP Socket Closed.")
+        log.debug("UDP socket closed")
 
     def __del__(self):
         """Terminates socket in case of faulty close"""
