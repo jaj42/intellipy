@@ -94,6 +94,34 @@ def test_association_request_uses_transport_mtu(transport):
     assert request.count(mtu) == 2
 
 
+def test_association_with_a_known_address():
+    """The request goes to `host`, without a connect indication."""
+    import socket
+
+    from intellipy.Sockets.UDP import UDP
+
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as monitor:
+        monitor.bind(("127.0.0.1", 0))
+        monitor.settimeout(1.0)
+        client = make_client()
+        client.socket = UDP(portAddress="127.0.0.1", portNumber=0, timeout=1.0)
+        # Only the request matters here: skip the reply handshake.
+        client._complete_association = lambda: None
+        try:
+            assert client.associate("127.0.0.1", monitor.getsockname()[1])
+            request = monitor.recv(2048)
+        finally:
+            client.socket.close()
+    assert client.codec.getMessageType(request) == "AssociationRequest"
+
+
+def test_known_address_is_for_udp_only():
+    client = make_client(transport="rs232")
+    with pytest.raises(ValueError, match="udp"):
+        client.associate("192.0.2.1")
+    assert client.socket.sent == []
+
+
 def test_create_event_during_stream_is_acknowledged(replies):
     """A repeated MDS create event mid-stream gets confirmed, not ignored."""
     create_event = replies[0]

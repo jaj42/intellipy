@@ -132,7 +132,7 @@ it. See {doc}`demographics`.
 
 | Symptom | Likely cause |
 |---|---|
-| `AssociationError: no ConnectIndicationEvent received` | Broadcasts are not reaching the host — wrong segment, firewall, or a router in between |
+| `AssociationError: no ConnectIndicationEvent received` | Broadcasts are not reaching the host — wrong segment, firewall, or a router in between; try `associate("<monitor's address>")` |
 | Associates, but no waveform samples | The priority list was not set, or was set with a name the monitor's tables do not know |
 | Numerics but the values are all `None` | Those objects are configured but not currently measuring |
 | Everything stops after ~30 s | Keep-alive not being sent — only an issue in a hand-rolled loop, `stream()` handles it |

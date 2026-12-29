@@ -71,6 +71,9 @@ from intellipy.enumerate import (
 
 __all__ = ["IntellivueClient", "AssociationError"]
 
+#: UDP port on which monitors accept associations, unless they announce another.
+DEFAULT_DATA_PORT = 24105
+
 #: The monitor expresses every duration in 1/8000 s ticks.
 TICKS_PER_SECOND = 8000
 
@@ -595,7 +598,7 @@ class IntellivueClient:
         self.close()
         return False
 
-    def associate(self):
+    def associate(self, host=None, port=DEFAULT_DATA_PORT):
         """Perform the association handshake.
 
         Over UDP the monitor speaks first: it broadcasts a connect indication
@@ -604,8 +607,21 @@ class IntellivueClient:
         Both paths then expect an association response followed by an MDS
         create event, which must be acknowledged.
 
+        The broadcast doesn't cross a router. To reach a monitor on another
+        network, or a particular one of several, name its address as `host`:
+        the request then goes there without waiting for a connect indication.
+
         The monitor answers with the subset of the requested poll profile
         options it will actually honour; see :attr:`granted_poll_options`.
+
+        Parameters
+        ----------
+        host: str, optional
+            Address of the monitor, UDP only. None (the default) waits for a
+            monitor to announce itself.
+
+        port: int
+            The monitor's data port, used with `host`.
 
         Returns
         -------
@@ -617,8 +633,17 @@ class IntellivueClient:
         AssociationError
             If the monitor refuses, releases, or never answers.
 
+        ValueError
+            If `host` is given for RS232.
+
         """
-        if self.transport == "udp":
+        if host is not None:
+            if self.transport != "udp":
+                raise ValueError("host is for the udp transport only")
+            self.socket.bind()
+            self.socket.portAddress = host
+            self.socket.portNumber = port
+        elif self.transport == "udp":
             self._await_connect_indication()
 
         mtu = MAX_MTU[self.transport]

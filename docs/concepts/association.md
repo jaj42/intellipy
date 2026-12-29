@@ -38,11 +38,17 @@ self.socket.portAddress = portAddress
 self.socket.portNumber = portNumber
 ```
 
-Consequences worth knowing: you cannot initiate a session on demand — you wait for the
-monitor's next announcement, which is why
+Consequences worth knowing: you wait for the monitor's next announcement, which is why
 {meth}`~intellipy.client.IntellivueClient.associate` allows several timeout periods
-here. And on a network with several monitors, the first announcement wins unless you
-bind to a specific address.
+here. And on a network with several monitors, the first announcement wins.
+
+If you know the monitor's address, skip this step: the request then goes straight to
+its data port, 24105 by default. This also works across a router, which the broadcast
+doesn't cross:
+
+```python
+client.associate("192.168.1.50")
+```
 
 Over RS232 there is no discovery: the client sends the association request straight
 away.

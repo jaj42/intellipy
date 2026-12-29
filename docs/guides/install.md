@@ -72,7 +72,8 @@ $ uv run pytest
 Practically this means:
 
 - The machine must be on the same network segment as the monitor, with broadcast
-  traffic reaching it — this rarely survives a router or a wireless bridge.
+  traffic reaching it — this rarely survives a router or a wireless bridge. For a
+  monitor on another network, pass its address: `client.associate("192.168.1.50")`.
 - Nothing else may hold port 24005. Only one client per monitor at a time in general;
   a monitor serves a limited number of associations.
 - Binding a privileged interface is not required (24005 is unprivileged), but a host
