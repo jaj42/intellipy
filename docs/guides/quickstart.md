@@ -78,7 +78,8 @@ Illustrative, with the shapes and the code spellings a real monitor produces:
 ```python
 {"kind": "numeric", "label": "Heart Rate", "handle": 33459,
  "time": 12.375, "value": 68.0,
- "unit": "bpm ( beats per minute used e.g. for HR/PULSE )"}
+ "unit": "bpm ( beats per minute used e.g. for HR/PULSE )",
+ "scada_type": "NOM_ECG_CARD_BEAT_RATE"}
 
 {"kind": "wave", "label": "NOM_ECG_ELEC_POTL_II", "object_label": "ECG Lead MCL",
  "handle": 686, "time": [12.372, 12.374, ...], "wave": [-0.04, -0.035, ...],

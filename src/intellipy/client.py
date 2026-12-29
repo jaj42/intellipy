@@ -24,7 +24,7 @@ original project already expect:
 kind            keys
 =============== =============================================================
 ``numeric``     ``kind``, ``label``, ``handle``, ``time``, ``value``, ``unit``,
-                ``measurement_state``, ``valid``
+                ``measurement_state``, ``valid``, ``scada_type``
 ``wave``        ``kind``, ``label``, ``object_label``, ``handle``, ``time``
                 (list), ``wave`` (list), ``unit``, ``sampling_rate``,
                 ``measurement_state``, ``valid``, ``markers`` (list)
@@ -36,6 +36,10 @@ kind            keys
 ``gap``         ``kind``, ``label`` (the polled object class), ``time``,
                 ``expected``, ``received``, ``lost``
 =============== =============================================================
+
+``scada_type`` says what a numeric measures, e.g. ``"NOM_ECG_CARD_BEAT_RATE"``,
+or is an int if the code is not in the nomenclature. It is also the ``label`` of
+a numeric whose object has no label of its own.
 
 Times are seconds elapsed since the association's relative time origin.
 
@@ -1162,6 +1166,9 @@ class IntellivueClient:
         pressure, say, reporting systolic/diastolic/mean together). Compound
         members share the object's label, so the SCADA type is appended to keep
         each series distinct -- matching the labels downstream consumers use.
+
+        Some monitors, such as the M3046A, don't label their objects. The SCADA
+        type is then the label.
         """
         attributes = observation.get("AttributeList", {})
         handle = observation.get("Handle")
@@ -1175,7 +1182,9 @@ class IntellivueClient:
 
         single = _attribute_value(attributes, "NOM_ATTR_NU_VAL_OBS").get("NuObsValue")
         if isinstance(single, dict):
-            yield self._numeric_sample(str(label), handle, timestamp, single)
+            yield self._numeric_sample(
+                str(label or single.get("SCADAType")), handle, timestamp, single
+            )
 
         compound = _attribute_value(attributes, "NOM_ATTR_NU_CMPD_VAL_OBS").get(
             "NuObsValCmp", {}
@@ -1186,9 +1195,12 @@ class IntellivueClient:
                     continue
                 value = entry.get("NuObsValue", {})
                 scada_type = value.get("SCADAType", "")
-                yield self._numeric_sample(
-                    f"{label}_{str(scada_type).split('_')[-1]}", handle, timestamp, value
+                name = (
+                    f"{label}_{str(scada_type).split('_')[-1]}"
+                    if label
+                    else str(scada_type)
                 )
+                yield self._numeric_sample(name, handle, timestamp, value)
 
     def _numeric_sample(self, label, handle, timestamp, value):
         """Build one numeric sample from a decoded ``NuObsValue``."""
@@ -1203,6 +1215,7 @@ class IntellivueClient:
             "unit": value.get("UNITType"),
             "measurement_state": state,
             "valid": valid and _is_number(number),
+            "scada_type": value.get("SCADAType"),
         }
 
     def _remember_wave_info(self, observation):

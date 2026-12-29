@@ -150,6 +150,56 @@ def test_nan_numeric_is_not_valid():
     assert not sample["valid"]
 
 
+def numeric_observation(attributes, label=None):
+    if label:
+        attributes = attributes | {"NOM_ATTR_ID_LABEL": {"TextId": label}}
+    return {
+        "Handle": 7,
+        "AttributeList": {
+            "AVAType": {k: {"AttributeValue": v} for k, v in attributes.items()}
+        },
+    }
+
+
+def nu_obs_value(scada_type):
+    return {"NuObsValue": {"SCADAType": scada_type, "FLOATType": 1, "MeasurementState": 0}}
+
+
+@pytest.mark.parametrize(
+    "label, scada_type, expected",
+    [
+        ("Heart Rate", "NOM_ECG_CARD_BEAT_RATE", "Heart Rate"),
+        (None, "NOM_ECG_CARD_BEAT_RATE", "NOM_ECG_CARD_BEAT_RATE"),
+        (None, 0xF0F0, "61680"),  # not in the nomenclature
+    ],
+)
+def test_numeric_label(label, scada_type, expected):
+    observation = numeric_observation(
+        {"NOM_ATTR_NU_VAL_OBS": nu_obs_value(scada_type)}, label
+    )
+    (sample,) = make_client()._parse_numerics(observation, 0.0)
+    assert sample["label"] == expected
+    assert sample["scada_type"] == scada_type
+
+
+@pytest.mark.parametrize(
+    "label, expected",
+    [
+        ("NBP", ["NBP_SYS", "NBP_DIA"]),
+        (None, ["NOM_PRESS_BLD_NONINV_SYS", "NOM_PRESS_BLD_NONINV_DIA"]),
+    ],
+)
+def test_compound_numeric_labels(label, expected):
+    types = ["NOM_PRESS_BLD_NONINV_SYS", "NOM_PRESS_BLD_NONINV_DIA"]
+    values = {f"NuObsValue_{i}": nu_obs_value(t) for i, t in enumerate(types)}
+    observation = numeric_observation(
+        {"NOM_ATTR_NU_CMPD_VAL_OBS": {"NuObsValCmp": values}}, label
+    )
+    samples = list(make_client()._parse_numerics(observation, 0.0))
+    assert [s["label"] for s in samples] == expected
+    assert [s["scada_type"] for s in samples] == types
+
+
 # -- lost poll results -------------------------------------------------------
 
 

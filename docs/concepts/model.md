@@ -106,6 +106,9 @@ which is what downstream consumers of the original project expect. Compound
 *waveforms* work the same way, except the sample's `label` is the full SCADA type and
 the object's own name is kept alongside it as `object_label`.
 
+Every numeric sample has its SCADA type as `scada_type`. Some monitors, such as the
+M3046A, don't send `NOM_ATTR_ID_LABEL` at all; the full SCADA type is then the `label`.
+
 (nomenclature)=
 ## Nomenclature: what all those `NOM_*` names are
 
