@@ -979,11 +979,16 @@ class IntellivueClient:
         entry. Keep-alive polls are injected automatically so the association
         survives quiet periods.
 
+        The stream also ends, with a `UserWarning`, when nothing has arrived
+        from the monitor for :attr:`keep_alive_time`: it answers each
+        keep-alive, so it was switched off or can't be reached any more.
+
         Parameters
         ----------
         duration: float, optional
             Seconds to stream for. None (the default) streams until the
-            monitor aborts or the caller stops consuming the generator.
+            monitor aborts or is gone, or the caller stops consuming the
+            generator.
 
         classes: sequence of str, optional
             Object classes to poll; defaults to numerics, waveforms and alarms.
@@ -1017,13 +1022,13 @@ class IntellivueClient:
         active = EXTENDED_POLL_PERIOD if ends is None else min(duration, EXTENDED_POLL_PERIOD)
         request_polls(active)
         polls_expire = started + active
-        last_sent = started
+        last_sent = last_heard = started
         # A keep-alive is due well before the association times out.
         keep_alive_period = max(self.keep_alive_time * KEEP_ALIVE_FRACTION, 1.0)
 
         while ends is None or time.monotonic() < ends:
             try:
-                message = self.socket.receive()
+                message = self._receive_within(keep_alive_period)
             except TimeoutError:
                 message = None
             except OSError:
@@ -1039,7 +1044,21 @@ class IntellivueClient:
                 elif message_type in POLL_REPLY_TYPES:
                     yield from self._decode_poll_reply(self.codec.readData(message))
 
+                # After the yield, so that a slow consumer doesn't look like a
+                # silent monitor. One which was switched off and on announces
+                # itself, but no longer knows this association.
+                if message_type != "ConnectIndicationEvent":
+                    last_heard = time.monotonic()
+
             now = time.monotonic()
+            if self.keep_alive_time and now - last_heard > self.keep_alive_time:
+                warnings.warn(
+                    f"nothing received from the monitor for {now - last_heard:.0f} s; "
+                    "the stream ends",
+                    stacklevel=2,
+                )
+                break
+
             if now > polls_expire - EXTENDED_POLL_RENEWAL and (
                 ends is None or ends > polls_expire
             ):
@@ -1055,6 +1074,20 @@ class IntellivueClient:
             if self.keep_alive_time and now - last_sent > keep_alive_period:
                 self.socket.send(self.codec.writeData("MDSSinglePollAction"))
                 last_sent = now
+
+    def _receive_within(self, seconds):
+        """Receive a message, waiting at most `seconds` if `timeout` is longer.
+
+        Keep-alives are sent between reads, so a read must not outlast the time
+        until the next one.
+        """
+        if not self.keep_alive_time or self.timeout <= seconds:
+            return self.socket.receive()
+        self.socket.set_timeout(seconds)
+        try:
+            return self.socket.receive()
+        finally:
+            self.socket.set_timeout(self.timeout)
 
     def stream_to_queues(self, numeric_queue=None, wave_queue=None, alarm_queue=None,
                          duration=None, enum_queue=None):

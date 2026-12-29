@@ -374,15 +374,79 @@ def test_short_stream_is_not_renewed(monkeypatch):
     assert extended_poll_periods(client) == pytest.approx([0.5])
 
 
-def test_keep_alives_at_a_third_of_the_timeout(monkeypatch):
+def test_keep_alives_at_a_third_of_the_timeout(monkeypatch, replies):
     import intellipy.client as module
 
     monkeypatch.setattr(module, "time", FakeClock(0.1))
-    client = make_client()
+    client = make_client(replies[1:2] * 1000)  # the monitor sends all the time
     client.keep_alive_time = 10.0
     list(client.stream(duration=20.0, classes=["NOM_MOC_VMO_METRIC_NU"]))
     keep_alives = [m for m in client.socket.sent if b"\x0c\x16" in m]
     assert len(keep_alives) == 5  # every ~3.4 s over 20 s
+
+
+def test_a_slow_consumer_does_not_end_the_stream(monkeypatch, replies):
+    """Messages wait in the socket meanwhile: the monitor isn't silent."""
+    import intellipy.client as module
+
+    clock = FakeClock(0.01)
+    monkeypatch.setattr(module, "time", clock)
+    client = make_client(replies[1:])
+    client.keep_alive_time = 10.0
+    handled = 0
+    with pytest.warns(UserWarning, match="nothing received"):  # at the end
+        for _ in client.stream():
+            handled += 1
+            clock.now += 20.0
+    assert client.socket.incoming == []
+    assert handled > 1
+
+
+def test_a_long_timeout_does_not_delay_keep_alives(monkeypatch):
+    """A read which blocks for the whole timeout still leaves time for them."""
+    import intellipy.client as module
+
+    clock = FakeClock(0.0)
+    monkeypatch.setattr(module, "time", clock)
+
+    class BlockingSocket(FakeSocket):
+        timeout = 60.0
+
+        def set_timeout(self, timeout):
+            self.timeout = timeout
+
+        def receive(self):
+            clock.now += self.timeout + 0.01
+            raise TimeoutError
+
+    client = make_client()
+    client.socket = BlockingSocket()
+    client.timeout = 60.0
+    client.keep_alive_time = 9.0
+    with pytest.warns(UserWarning, match="nothing received"):
+        list(client.stream())
+    assert len([m for m in client.socket.sent if b"\x0c\x16" in m]) >= 2
+    assert client.socket.timeout == 60.0  # as before
+
+
+def connect_indication():
+    """Enough of a connect indication to be recognised as one."""
+    return b"\x00\x00\x01\x00" + bytes(100)
+
+
+@pytest.mark.parametrize("incoming", [[], [connect_indication()] * 1000])
+def test_stream_ends_when_the_monitor_is_gone(monkeypatch, incoming):
+    """Silence ends it, and so does a monitor which only announces itself."""
+    import intellipy.client as module
+
+    clock = FakeClock(0.1)
+    monkeypatch.setattr(module, "time", clock)
+    client = make_client(incoming)
+    client.keep_alive_time = 10.0
+    with pytest.warns(UserWarning, match="nothing received"):
+        list(client.stream())
+    assert 10.0 < clock.now < 11.0
+    assert any(b"\x0c\x16" in m for m in client.socket.sent)  # it was asked first
 
 
 # -- UDP socket ----------------------------------------------------------------

@@ -139,6 +139,10 @@ minute before they expire. Pacing off send time rather
 than off received traffic means the keep-alive does not depend on data arriving —
 which is exactly the case where it is needed.
 
+A monitor that is switched off or unplugged sends no abort, it just falls silent. Since
+a live one answers every keep-alive, `stream()` takes silence for the whole
+`keep_alive_time` as the end: it warns and returns, and the caller can associate again.
+
 ## Releasing
 
 A clean shutdown sends a `ReleaseRequest` (session byte `0x09`) and waits for the
